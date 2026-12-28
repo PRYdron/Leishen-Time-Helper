@@ -57,10 +57,12 @@ pub struct OverlayWindow {
     pub hwnd: HWND,
     pub d2d: D2dSurface,
     pub visible: bool,
-    pub hover_expanded: bool,
+    pub hover_expanded:bool,
+    pub hover_since:Option<Instant>,
     pub mouse_inside: bool,
     pub leave_at: Option<Instant>,
     pub fullscreen_active: bool,
+    pub pin_expanded:bool,
     pub dragging: bool,
     pub drag_origin_cursor: POINT,
     pub drag_origin_win: POINT,
@@ -82,6 +84,7 @@ impl OverlayWindow {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinst.into(),
+            hIcon:crate::tray::TrayController::load_app_icon(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: PCWSTR(cls.as_ptr()),
                 ..Default::default()
@@ -95,8 +98,7 @@ impl OverlayWindow {
                 WS_POPUP,
                 120,
                 80,
-                404,
-                226,
+                392,206,
                 None,
                 None,
                 hinst,
@@ -113,10 +115,11 @@ impl OverlayWindow {
                 hwnd,
                 d2d,
                 visible: true,
-                hover_expanded: false,
+            hover_expanded:false, hover_since:None,
                 mouse_inside: false,
                 leave_at: None,
                 fullscreen_active: false,
+            pin_expanded:false,
                 dragging: false,
                 drag_origin_cursor: POINT::default(),
                 drag_origin_win: POINT::default(),
@@ -135,7 +138,7 @@ impl OverlayWindow {
     }
 
     pub fn is_effectively_collapsed(&self, snap: &StateSnapshot) -> bool {
-        if self.fullscreen_active
+        if self.fullscreen_active && !self.pin_expanded
             && snap.config.overlay.fullscreen_behavior == FullscreenBehavior::LowDistraction
         {
             return true;
@@ -151,18 +154,9 @@ impl OverlayWindow {
 
         let hide_for_fs = self.fullscreen_active
             && snap.config.overlay.fullscreen_behavior == FullscreenBehavior::AutoHide;
-        let low_distraction = self.fullscreen_active
-            && snap.config.overlay.fullscreen_behavior == FullscreenBehavior::LowDistraction;
-
-        let collapsed = self.is_effectively_collapsed(snap);
-        let (w_dip, h_dip) = if low_distraction {
-            (278.0, 42.0)
-        } else if collapsed {
-            (392.0, 48.0)
-
-        } else {
-            (392.0, 206.0)
-        };
+        let collapsed=self.is_effectively_collapsed(snap);
+        let (w_dip,h_dip)=if collapsed {(392.0,48.0)}else{
+            (392.0,206.0) };
 
         let size_changed = (self.cur_w_dip - w_dip).abs() > 0.5 || (self.cur_h_dip - h_dip).abs() > 0.5;
         self.cur_w_dip = w_dip;
@@ -196,18 +190,19 @@ impl OverlayWindow {
                 let _ = SetWindowPos(self.hwnd, z, x, y, w_px, h_px, SWP_NOACTIVATE);
                 if !crate::offscreen_preview(){self.clamp_to_monitor(snap.config.overlay.edge_snap);}
             } else if size_changed {
-                let _ = SetWindowPos(self.hwnd, z, 0, 0, w_px, h_px, SWP_NOMOVE | SWP_NOACTIVATE);
-                self.d2d.resize(w_px as u32, h_px as u32);
-                if !crate::offscreen_preview(){self.clamp_to_monitor(snap.config.overlay.edge_snap);}
+                let _ = SetWindowPos(self.hwnd,z,0,0,w_px,h_px,SWP_NOMOVE|SWP_NOACTIVATE);
+                if !crate::offscreen_preview() && !collapsed && !self.hover_expanded { self.clamp_to_monitor(false); }
             } else {
                 let _ = SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
 
-            let op_pct = if low_distraction {
-                snap.config.overlay.opacity_percent.min(62)
-            } else {
-                snap.config.overlay.opacity_percent
-            };
+            if size_changed || init_position {
+                self.d2d.discard_target();
+                self.hit_boxes.clear();
+                self.hovered_ctrl=None;
+                self.invalidate();
+            }
+            let op_pct=snap.config.overlay.opacity_percent;
             let alpha = ((op_pct as f32 / 100.0) * 255.0).round().clamp(110.0, 255.0) as u8;
             let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
 
@@ -284,6 +279,7 @@ impl OverlayWindow {
             let _ = GetCursorPos(&mut cur);
             let mut wr = RECT::default();
             let _ = GetWindowRect(self.hwnd, &mut wr);
+            self.hover_since=None;
             self.dragging = true;
             self.drag_origin_cursor = cur;
             self.drag_origin_win = POINT {
@@ -343,16 +339,12 @@ impl OverlayWindow {
                 };
                 let _ = TrackMouseEvent(&mut tme);
             }
-            if snap.config.overlay.collapsed
-                && snap.config.overlay.hover_expand_when_collapsed
-                && !self.hover_expanded
-            {
-                self.hover_expanded = true;
-                self.sync_window_metrics(snap, false);
-                self.invalidate();
-                return true;
-            }
         }
+        // Hover expansion is opt-in and limited to the left-hand status area.
+        if snap.config.overlay.collapsed && snap.config.overlay.hover_expand_when_collapsed
+            && !self.hover_expanded && !self.fullscreen_active && px_x as f32 / self.dpi_scale() < 235.0 {
+            self.hover_since.get_or_insert_with(Instant::now);
+        }else{self.hover_since=None;}
         let scale = self.dpi_scale();
         let x = px_x as f32 / scale;
         let y = px_y as f32 / scale;
@@ -370,7 +362,7 @@ impl OverlayWindow {
     }
 
     pub fn on_mouse_leave(&mut self) {
-        self.mouse_inside = false;
+        self.mouse_inside = false; self.hover_since=None;
         self.hovered_ctrl = None;
         if self.hover_expanded {
             self.leave_at = Some(Instant::now());
@@ -391,7 +383,8 @@ impl OverlayWindow {
         match hit {
             Some(OverlayControlId::BtnSettings) => Some(OverlayAction::OpenSettings),
             Some(OverlayControlId::BtnCollapse) => {
-                let next = !snap.config.overlay.collapsed;
+                let next = !self.is_effectively_collapsed(snap); self.hover_since=None;
+                self.pin_expanded=self.fullscreen_active && !next;
                 self.hover_expanded = false;
                 Some(OverlayAction::ToggleCollapsed(next))
             }
@@ -411,7 +404,7 @@ impl OverlayWindow {
                 Some(OverlayAction::Command(UiCommand::OpenLeishen))
             }
             None => {
-                self.begin_drag();
+                if !self.hit_boxes.is_empty() && y<=48.0 && x<self.cur_w_dip-130.0 {self.begin_drag();}
                 None
             }
         }
@@ -451,12 +444,7 @@ impl OverlayWindow {
 
         let accent = accent_color(&snap.accent_kind);
         let collapsed = self.is_effectively_collapsed(snap);
-        let low_distraction = self.fullscreen_active
-            && snap.config.overlay.fullscreen_behavior == FullscreenBehavior::LowDistraction;
-
-        if low_distraction {
-            self.paint_low_distraction(&rt, snap, w, h, accent);
-        } else if collapsed {
+        if collapsed {
             self.paint_mini_pill(&rt, snap, w, h, accent);
         } else {
             self.paint_expanded(&rt, snap, w, h, accent, cover_bmp.as_ref());
@@ -468,38 +456,28 @@ impl OverlayWindow {
         }
     }
 
-    fn paint_low_distraction(
-        &mut self,
-        rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
-        snap: &StateSnapshot,
-        w: f32,
-        h: f32,
-        accent: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
-    ) {
-        fill_round_rect(rt, rect_f(0.0, 0.0, w, h), 10.0, rgba(0x0A0F1A, 0.94));
-        stroke_round_rect(rt, rect_f(0.5, 0.5, w - 1.0, h - 1.0), 10.0, rgba(0x38BDF8, 0.35), 1.0);
-        fill_circle(rt, 16.0, h * 0.5, 4.0, accent);
-        let text = if let Some(cd) = &snap.countdown {
-            format!(
-                "{:02}:{:02} · {} · 低干扰",
-                cd.remaining_seconds / 60,
-                cd.remaining_seconds % 60,
-                snap.status_tag
-            )
-        } else {
-            format!("{} · {}", snap.status_tag, snap.status_headline)
-        };
-        draw_text(
-            rt,
-            &self.d2d,
-            &text,
-            rect_f(28.0, 0.0, w - 36.0, h),
-            12.0,
-            true,
-            rgba(0xE2E8F0, 0.95),
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        );
+    fn paint_header_controls(&mut self,rt:&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,w:f32,mini:bool){
+        for (i,(id,glyph)) in [
+            (OverlayControlId::BtnSettings,"\u{E713}"),
+            (OverlayControlId::BtnCollapse,if mini {"\u{E70D}"}else{"\u{E70E}"}),
+            (OverlayControlId::BtnHide,"\u{E921}"),
+            (OverlayControlId::BtnClose,"\u{E8BB}"),
+        ].into_iter().enumerate(){
+            let r=header_rect(w,i);
+            self.hit_boxes.insert(id,r);
+            if self.hovered_ctrl==Some(id){fill_round_rect(rt,r,7.0,rgba(if i==3 {0xE34D63}else{0xFFFFFF},if i==3 {0.8}else{0.16}));}
+            draw_text_ex(rt,&self.d2d,"Segoe MDL2 Assets",glyph,r,if i==0 {18.0}else{14.0},DWRITE_FONT_WEIGHT_NORMAL,false,rgba(0xF8FAFC,1.0),DWRITE_TEXT_ALIGNMENT_CENTER,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,false);
+        }
+    }
+
+    pub fn can_expand_in_place(&self)->bool{
+        unsafe{
+            let mut wr=RECT::default();
+            let mut mi=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+            GetWindowRect(self.hwnd,&mut wr).is_ok() &&
+            GetMonitorInfoW(MonitorFromWindow(self.hwnd,MONITOR_DEFAULTTONEAREST),&mut mi).as_bool() &&
+            wr.top+(206.0*self.dpi_scale()).ceil() as i32 <= mi.rcWork.bottom
+        }
     }
 
     fn paint_mini_pill(
@@ -511,14 +489,9 @@ impl OverlayWindow {
         accent: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
     ) {
         fill_round_rect(rt, rect_f(0.0, 0.0, w, h), 12.0, rgba(0x0B101C, 1.0));
-        stroke_round_rect(rt, rect_f(0.5, 0.5, w - 1.0, h - 1.0), 12.0, accent, 1.0);
-
-        draw_esports_bolt(rt, 13.0, 14.0, 0.92, accent);
-        let pulse = 0.25 + 0.25 * (self.pulse_phase.sin() * 0.5 + 0.5);
-        fill_circle(rt, 38.0, h * 0.5, 6.5, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: pulse, ..accent });
-        fill_circle(rt, 38.0, h * 0.5, 3.2, accent);
-
-        let left_x = 50.0;
+        stroke_round_rect(rt,rect_f(0.5,0.5,w-1.0,h-1.0),12.0,rgba(0xffffff,0.1),1.0);
+        draw_esports_bolt(rt,16.0,12.0,0.92,rgba(0xC0FC49,1.0));
+        let left_x=48.0;
         if let Some(cd) = &snap.countdown {
             let t = format!("{:02}:{:02}", cd.remaining_seconds / 60, cd.remaining_seconds % 60);
             draw_text_ex(
@@ -538,8 +511,8 @@ impl OverlayWindow {
             draw_text(
                 rt,
                 &self.d2d,
-                &format!("{} · {}", snap.status_tag, snap.status_headline),
-                rect_f(left_x + 64.0, 0.0, 185.0, h),
+                    &snap.status_tag,
+                    rect_f(left_x+64.0,0.0,145.0,h),
                 12.5,
                 false,
                 rgba(0xCBD5E1, 1.0),
@@ -550,8 +523,8 @@ impl OverlayWindow {
             draw_text(
                 rt,
                 &self.d2d,
-                &format!("{}  ·  {}", snap.status_tag, snap.status_headline),
-                rect_f(left_x, 0.0, 248.0, h),
+                if snap.status_tag=="待机监听中" {"等待雷神启动"}else if snap.status_tag=="实时监控中" {"等待加速"}else{&snap.status_headline},
+                rect_f(left_x,0.0,208.0,h),
                 13.0,
                 true,
                 rgba(0xF1F5F9, 1.0),
@@ -560,35 +533,7 @@ impl OverlayWindow {
             );
         }
 
-        let btn_set = rect_f(w - 68.0, 9.0, 28.0, 30.0);
-        let btn_exp = rect_f(w - 36.0, 9.0, 28.0, 30.0);
-        self.hit_boxes.insert(OverlayControlId::BtnSettings, btn_set);
-        self.hit_boxes.insert(OverlayControlId::BtnCollapse, btn_exp);
-
-        draw_button(
-            rt,
-            &self.d2d,
-            btn_set,
-            "⚙",
-            rgba(0xFFFFFF, 0.06),
-            None,
-            rgba(0xCBD5E1, 1.0),
-            self.hovered_ctrl == Some(OverlayControlId::BtnSettings),
-            13.0,
-            false,
-        );
-        draw_button(
-            rt,
-            &self.d2d,
-            btn_exp,
-            "▾",
-            rgba(0xFFFFFF, 0.06),
-            None,
-            accent,
-            self.hovered_ctrl == Some(OverlayControlId::BtnCollapse),
-            14.0,
-            true,
-        );
+        self.paint_header_controls(rt,w,true);
     }
 
     fn paint_expanded(
@@ -673,17 +618,7 @@ impl OverlayWindow {
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
         );
-        for (i,(id,glyph)) in [
-            (OverlayControlId::BtnSettings,"\u{E713}"),
-            (OverlayControlId::BtnCollapse,"\u{E70E}"),
-            (OverlayControlId::BtnHide,"\u{E921}"),
-            (OverlayControlId::BtnClose,"\u{E8BB}"),
-        ].into_iter().enumerate(){
-            let r=rect_f(w-129.0+i as f32*30.0,9.0,29.0,29.0);
-            self.hit_boxes.insert(id,r);
-            if self.hovered_ctrl==Some(id){fill_round_rect(rt,r,7.0,rgba(if i==3 {0xE34D63}else{0xFFFFFF},if i==3 {0.8}else{0.16}));}
-            draw_text_ex(rt,&self.d2d,"Segoe MDL2 Assets",glyph,r,if i==0 {18.0}else{14.0},DWRITE_FONT_WEIGHT_NORMAL,false,rgba(0xF8FAFC,1.0),DWRITE_TEXT_ALIGNMENT_CENTER,DWRITE_PARAGRAPH_ALIGNMENT_CENTER,false);
-        }
+        self.paint_header_controls(rt,w,false);
         let idle = snap.active_games.is_empty() && matches!(snap.status_tag.as_str(),"实时监控中"|"待机监听中");
         let tag=if idle {"监控中"}else{&snap.status_tag};
         let accent=if idle {rgba(0xC0FC49,1.0)}else{accent};
@@ -987,5 +922,20 @@ mod cover_tests {
         snap.active_games[0].game_name="Unknown".to_string();
         snap.active_games[0].cover_path=None;
         assert_eq!(current_cover(&snap),None);
+    }
+}
+
+fn header_rect(w:f32,i:usize)->D2D_RECT_F {
+    rect_f(w-129.0+i as f32*30.0,9.0,29.0,29.0)
+}
+#[test]
+fn controls_remain_separate_at_common_scale_factors(){
+    for scale in [1.0,1.25,1.5,2.0]{
+        for i in 0..4{
+            let r=header_rect(392.0,i);
+            let x=((r.left+14.5)*scale).round()/scale;
+            assert!(hit_rect(r,x,23.0));
+            assert_eq!((0..4).filter(|j| hit_rect(header_rect(392.0,*j),x,23.0)).count(),1);
+        }
     }
 }

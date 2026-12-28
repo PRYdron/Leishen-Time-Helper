@@ -32,7 +32,7 @@ impl TrayController {
         me
     }
 
-    fn load_app_icon() -> HICON {
+    pub fn load_app_icon() -> HICON {
         unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             if let Ok(icon) = LoadIconW(hinst, PCWSTR(1usize as *const u16)) {

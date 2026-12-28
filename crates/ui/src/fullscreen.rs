@@ -2,30 +2,25 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
-};
+use leishen_shared::protocol::ActiveGameView;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
 };
 
-/// Detects whether a full-screen game (exclusive D3D or borderless fullscreen) is currently active.
-/// Excludes our own windows and Windows Desktop/Shell (`Progman`, `WorkerW`, `Shell_TrayWnd`).
-pub fn is_fullscreen_game_active(own_pid: u32) -> bool {
-    unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY {
-                return true;
-            }
-        }
+fn matches_game(pid:u32, own_pid:u32, games:&[ActiveGameView])->bool{
+    pid!=0 && pid!=own_pid && games.iter().any(|g| !g.is_starting && g.matched_pid==Some(pid))
+}
 
+pub fn is_fullscreen_game_active(own_pid:u32,games:&[ActiveGameView])->bool{
+    if !games.iter().any(|g|g.matched_pid.is_some()){return false}
+    unsafe {
         let fg: HWND = GetForegroundWindow();
         if fg.is_invalid() {
             return false;
         }
         let mut fg_pid = 0u32;
         let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-        if fg_pid == 0 || fg_pid == own_pid {
+        if !matches_game(fg_pid,own_pid,games) {
             return false;
         }
 
@@ -56,4 +51,15 @@ pub fn is_fullscreen_game_active(own_pid: u32) -> bool {
         let mr = mi.rcMonitor;
         wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
     }
+}
+
+#[test]
+fn only_matched_game_can_switch_layout(){
+    let mut snap=crate::demo_snapshot("playing");
+    snap.active_games[0].matched_pid=Some(300);
+    assert!(!matches_game(300,1,&[]));
+    assert!(!matches_game(200,1,&snap.active_games));
+    assert!(matches_game(300,1,&snap.active_games));
+    snap.active_games[0].matched_pid=None;
+    assert!(!matches_game(300,1,&snap.active_games));
 }

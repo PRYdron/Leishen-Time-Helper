@@ -74,7 +74,7 @@ impl Default for OverlayAppearanceConfig {
             always_on_top: true,
             opacity_percent: 94,
             edge_snap: true,
-            hover_expand_when_collapsed: true,
+            hover_expand_when_collapsed: false,
             collapsed: false,
             fullscreen_behavior: FullscreenBehavior::LowDistraction,
             pos_x: None,

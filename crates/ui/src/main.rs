@@ -138,7 +138,8 @@ fn demo_snapshot(mode: &str) -> StateSnapshot {
             s.active_games.clear(); s.v32_conflict.has_conflict=true;
             s.status_tag="实时监控中".into();
         }
-        "idle" => {
+        "idle" | "compact" => {
+            s.config.overlay.collapsed=mode=="compact";
             s.active_games.clear();
             s.status_tag="实时监控中".into();
             s.accent_kind="volt".into();
@@ -396,7 +397,9 @@ fn drain_ipc_events(app: &mut UiApp) {
             DaemonEvent::Snapshot { data } => {
                 let first = !app.first_snap_applied;
                 app.first_snap_applied = true;
-                app.snapshot = *data;
+                    app.snapshot = *data;
+                    if !app.snapshot.active_games.iter().any(|g|g.matched_pid.is_some()) {app.overlay.fullscreen_active=false;app.overlay.pin_expanded=false;}
+                    if !app.snapshot.config.overlay.collapsed {app.overlay.hover_expanded=false;app.overlay.hover_since=None;}
                 app.overlay.sync_window_metrics(&app.snapshot, first);
                 app.overlay.invalidate();
                 if app.settings.visible {
@@ -489,7 +492,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         if wparam.0 == TIMER_ANIM_ID {
-                            // Collapse hover-expanded bar cleanly 320ms after mouse leaves
+                            if app.overlay.hover_since.is_some_and(|t| t.elapsed()>=Duration::from_millis(480)){
+                                app.overlay.hover_since=None;
+                                if app.overlay.mouse_inside && !app.overlay.dragging && app.overlay.can_expand_in_place()
+                                    && app.snapshot.config.overlay.collapsed && app.snapshot.config.overlay.hover_expand_when_collapsed {
+                                    app.overlay.hover_expanded=true;
+                                    app.overlay.sync_window_metrics(&app.snapshot,false);
+                                    app.overlay.invalidate();
+                                }
+                            }
                             if let Some(left) = app.overlay.leave_at {
                                 if !app.overlay.mouse_inside
                                     && Instant::now().duration_since(left)
@@ -512,9 +523,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 app.overlay.invalidate();
                             }
                         } else if wparam.0 == TIMER_FS_CHECK_ID {
-                            let fs = is_fullscreen_game_active(app.own_pid);
+                            let fs = is_fullscreen_game_active(app.own_pid,&app.snapshot.active_games);
                             if fs != app.overlay.fullscreen_active {
                                 app.overlay.fullscreen_active = fs;
+                                app.overlay.pin_expanded=false;
                                 app.overlay.sync_window_metrics(&app.snapshot, false);
                                 app.overlay.invalidate();
                             }
@@ -572,11 +584,16 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             return LRESULT(0);
         }
+        0x0215 | 0x001F => { // WM_CAPTURECHANGED / WM_CANCELMODE
+            APP.with(|cell|if let Ok(mut a)=cell.try_borrow_mut(){if let Some(app)=a.as_mut(){app.overlay.dragging=false;}});
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let (x, y) = signed_lo_hi(lparam);
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
+                        if wparam.0 & 1 == 0 { app.overlay.dragging=false; }
                         app.overlay.on_mouse_move(x, y, &app.snapshot);
                     }
                 }

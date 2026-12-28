@@ -182,6 +182,7 @@ impl SettingsWindow {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinst.into(),
+                hIcon:crate::tray::TrayController::load_app_icon(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: PCWSTR(cls.as_ptr()),
                 ..Default::default()
@@ -1380,7 +1381,7 @@ impl SettingsWindow {
         self.hit_boxes.insert(SettingsControlId::OpacitySlider, slider_hit);
 
         self.paint_setting_toggle_row(rt, 244.0, "靠近屏幕边缘时吸附", "", snap.config.overlay.edge_snap, SettingsControlId::ToggleEdgeSnap);
-        self.paint_setting_toggle_row(rt, 316.0, "鼠标移入迷你条时展开", "", snap.config.overlay.hover_expand_when_collapsed, SettingsControlId::ToggleHoverExpand);
+        self.paint_setting_toggle_row(rt, 316.0, "悬停在迷你条文字上半秒后展开", "", snap.config.overlay.hover_expand_when_collapsed, SettingsControlId::ToggleHoverExpand);
 
         // Fullscreen mode 3-way selector
         let fcard = rect_f(234.0, 388.0, 682.0, 92.0);
